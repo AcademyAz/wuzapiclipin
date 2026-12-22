@@ -223,6 +223,48 @@ func mergeMentionJIDs(explicit []string, text string) []string {
 	return out
 }
 
+// redactTokenInURL returns u as a string with any "token" query parameter
+// (case-insensitive, including repeated occurrences) replaced by REDACTED.
+// Malformed queries hide the entire URL because partial parsing can drop tokens.
+// Keeps ?token= query auth working without leaking credentials into logs (#316).
+func redactTokenInURL(u *url.URL) string {
+	if u == nil {
+		return ""
+	}
+	if u.RawQuery == "" {
+		return u.String()
+	}
+	q, err := url.ParseQuery(u.RawQuery)
+	if err != nil {
+		return "REDACTED"
+	}
+	redacted := false
+	for k := range q {
+		if strings.EqualFold(k, "token") {
+			q.Set(k, "REDACTED")
+			redacted = true
+		}
+	}
+	if !redacted {
+		return u.String()
+	}
+	clone := *u
+	clone.RawQuery = q.Encode()
+	return clone.String()
+}
+
+// redactTokenInRawURL redacts ?token= from a raw URL string (such as the HTTP
+// Referer header sent by /login/?token=...). Unparseable URLs are hidden entirely.
+func redactTokenInRawURL(raw string) string {
+	if raw == "" {
+		return ""
+	}
+	if parsed, err := url.Parse(raw); err == nil {
+		return redactTokenInURL(parsed)
+	}
+	return "REDACTED"
+}
+
 func Find(slice []string, val string) bool {
 	for _, item := range slice {
 		if item == val {
@@ -368,9 +410,14 @@ func callHook(myurl string, payload map[string]string, userID string) {
 
 // webhook for regular messages with HMAC
 func callHookWithHmac(myurl string, payload map[string]string, userID string, encryptedHmacKey []byte) {
+	postHookWithHmac(clientManager.GetHTTPClient(userID), myurl, payload, userID, encryptedHmacKey)
+}
+
+// postHookWithHmac delivers with the client the caller looked up, so a delivery
+// queued just before its session stops still has one.
+func postHookWithHmac(client *resty.Client, myurl string, payload map[string]string, userID string, encryptedHmacKey []byte) {
 	log.Info().Str("userID", userID).Msg("Sending POST to client with retry logic")
 
-	client := clientManager.GetHTTPClient(userID)
 	if client == nil {
 		log.Warn().Str("userID", userID).Msg("HTTP client is nil for user, skipping webhook")
 		return
@@ -773,6 +820,18 @@ func extractFirstURL(text string) string {
 
 	return match
 }
+
+// resolveLinkPreviewURL returns the URL whose Open Graph tags build the preview
+// card: the override when it is a valid https URL, otherwise the link found in the body.
+func resolveLinkPreviewURL(bodyURL, override string) string {
+	override = strings.TrimSpace(override)
+	if u, err := url.Parse(override); err == nil && u.Scheme == "https" && u.Hostname() != "" {
+		return override
+	}
+
+	return bodyURL
+}
+
 func fetchOpenGraphData(ctx context.Context, urlStr string) openGraphResult {
 	pageData, _, err := fetchURLBytes(ctx, urlStr, openGraphPageMaxBytes)
 	if err != nil {

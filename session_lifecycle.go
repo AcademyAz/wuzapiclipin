@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/rs/zerolog/log"
+	"go.mau.fi/whatsmeow"
 )
 
 // Guarded by proxyPoolMu, like session start reservations.
@@ -41,6 +42,30 @@ func sessionContext(kill <-chan bool) (context.Context, context.CancelFunc) {
 		}
 	}()
 	return ctx, cancel
+}
+
+// qrPairingFailed reports whether a closed QR channel ended without a login:
+// no success event, and the client isn't logged in (whatsmeow reports an
+// unexpected-state event when pairing already happened before the channel
+// was set up). A pairing error can come after whatsmeow already set
+// Store.ID (e.g. the device store failed to save), so Store.ID alone can't
+// tell. Passkey errors leave the channel open and never reach this check.
+func qrPairingFailed(paired bool, client *whatsmeow.Client) bool {
+	return !paired && !client.IsLoggedIn()
+}
+
+// A manual disconnect can stop Whatsmeow's QR emitter without closing its
+// output channel. Session shutdown must not depend on that channel closing.
+func receiveSessionQR(ctx context.Context, qrChan <-chan whatsmeow.QRChannelItem) (whatsmeow.QRChannelItem, bool) {
+	if ctx.Err() != nil {
+		return whatsmeow.QRChannelItem{}, false
+	}
+	select {
+	case <-ctx.Done():
+		return whatsmeow.QRChannelItem{}, false
+	case evt, ok := <-qrChan:
+		return evt, ok
+	}
 }
 
 // A registered goroutine owns its proxy until it has finished shutting down,
@@ -151,4 +176,22 @@ func waitForSessionStop(ctx context.Context, userID string) error {
 		case <-ticker.C:
 		}
 	}
+}
+
+// sessionDeletionClient allows the local-only recovery contract to be tested
+// without opening a live WhatsApp connection.
+type sessionDeletionClient interface {
+	IsConnected() bool
+	Logout(context.Context) error
+	Disconnect()
+}
+
+func disconnectSessionForDeletion(ctx context.Context, client sessionDeletionClient, preserveDevices bool) error {
+	var err error
+	if !preserveDevices && client.IsConnected() {
+		err = client.Logout(ctx)
+	}
+	// A failed remote logout must not prevent local session shutdown.
+	client.Disconnect()
+	return err
 }

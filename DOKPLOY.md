@@ -45,46 +45,57 @@ Após o deploy, valide:
 
 Restrinja `/api` e `/dashboard` no proxy ou firewall antes de liberar o serviço em produção.
 
-## Atualização para a v1.1.0 (pool de proxies)
+## Atualização para a v1.1.2
 
-Produção roda hoje `1.0.7-clipin.1` (branch `codex/fix-whatsapp-client-outdated`). A branch `atualiza-wuzapi-v1.1.0` junta a v1.1.0 do projeto original com as funções do fork e com essa correção. Ao iniciar, a versão nova aplica no PostgreSQL as migrações 12 a 15 (`repair_webhook_use_proxy`, `add_days_to_sync_history`, `add_proxy_pool`, `add_device_jid`). Elas não têm volta automática, por isso o backup é obrigatório.
+Produção roda hoje `1.1.0-clipin.1` (branch `atualiza-wuzapi-v1.1.0`, commit `6b618e2`). A branch `update/wuzapi-v1.1.2` junta a v1.1.2 do projeto original com as funções do fork: pagamento, carrossel com botão de copiar, status com imagem e ignorar grupos por sessão.
+
+Ao iniciar, a versão nova aplica no PostgreSQL as migrações 16 (`add_message_sent_at`), 17 (`message_sent_at_timezone`) e 18 (`unique_user_tokens`). Elas não têm volta automática. A 17 regrava a tabela `message_history` (669 MB em 22/12/2026), então a primeira subida pode demorar mais.
 
 ### Antes
 
-1. Escolha um horário de pouco movimento. Os números ficam fora por um a dois minutos durante a troca do container.
-2. Anote a branch e o commit atuais do serviço no Dokploy (hoje `codex/fix-whatsapp-client-outdated`, commit `b07b4d7`).
-3. Faça um backup do banco e confira o tamanho do arquivo:
+1. Escolha um horário de pouco movimento. Todos os números ficam fora durante a troca do container.
+2. Anote quantos `logged_in_users` o `GET /health` mostra.
+3. Confira que não há token vazio ou repetido. A consulta deve voltar sem linhas; se voltar alguma, a versão nova não sobe:
 
-```bash
-docker exec <container-do-db> pg_dump -U wuzapi -d wuzapi -Fc -f /tmp/wuzapi-antes-v110.dump
-docker cp <container-do-db>:/tmp/wuzapi-antes-v110.dump ./wuzapi-antes-v110.dump
+```sql
+SELECT id FROM users
+WHERE token IS NULL OR TRIM(token) = ''
+   OR token IN (SELECT token FROM users GROUP BY token HAVING COUNT(*) > 1);
 ```
 
-4. Confirme que `WUZAPI_GLOBAL_ENCRYPTION_KEY` está guardada fora do servidor.
+4. Faça um backup do banco e confira o tamanho do arquivo:
+
+```bash
+docker exec <container-do-db> pg_dump -U wuzapi -d wuzapi -Fc -f /tmp/wuzapi-antes-v112.dump
+docker cp <container-do-db>:/tmp/wuzapi-antes-v112.dump ./wuzapi-antes-v112.dump
+```
+
+5. Confirme que `WUZAPI_GLOBAL_ENCRYPTION_KEY` está guardada fora do servidor.
 
 ### Deploy
 
-1. No Dokploy, troque a branch do serviço para `atualiza-wuzapi-v1.1.0` (ou faça o merge dela na branch usada em produção).
-2. Em **Environment**, acrescente `WUZAPI_PROXY_POOL_FALLBACK=direct`. As demais variáveis novas têm padrão no `docker-compose.yml`.
-3. Faça o deploy e acompanhe os logs até aparecer `Database migration applied` para as migrações 12 a 15.
+1. No Dokploy, troque a branch do serviço para `update/wuzapi-v1.1.2`.
+2. As variáveis novas têm padrão no `docker-compose.yml`. `WUZAPI_WEBHOOK_VERIFY_TLS` vem ligada: um webhook com certificado inválido deixa de receber eventos.
+3. Faça o deploy e acompanhe os logs até aparecer `Database migration applied` para as migrações 16 a 18.
 
 ### Conferência
 
-1. `GET /health` deve mostrar `"version":"1.1.0-clipin.1"` e o mesmo número de `logged_in_users` de antes.
-2. `GET /admin/proxy-pool` com o token de admin deve responder `200` com uma lista vazia.
-3. Mande uma mensagem de teste em cada projeto (ClipinAgenda, ClipinShop, ClipinAtende) e confira o webhook.
+1. `GET /health` deve mostrar `"version":"1.1.2-clipin.1"` e o mesmo número de `logged_in_users` de antes.
+2. Mande uma mensagem de teste em cada projeto (ClipinAgenda, ClipinShop, ClipinAtende, ClipinFood) e confira o webhook.
+3. Teste botões, carrossel, solicitação de pagamento e status com imagem.
+4. Confira que os logs não mostram webhook com `status=401`.
 
 ### Se der errado
 
-1. Volte a branch do serviço para `codex/fix-whatsapp-client-outdated` e faça o deploy.
-2. Se a versão antiga não subir por causa das migrações, restaure o backup:
+1. Volte a branch do serviço para `atualiza-wuzapi-v1.1.0` e faça o deploy.
+2. Se a versão antiga não funcionar por causa das migrações, pare o `wuzapi-server` e restaure o backup:
 
 ```bash
-docker cp ./wuzapi-antes-v110.dump <container-do-db>:/tmp/restaurar.dump
+docker cp ./wuzapi-antes-v112.dump <container-do-db>:/tmp/restaurar.dump
 docker exec <container-do-db> pg_restore -U wuzapi -d wuzapi --clean --if-exists /tmp/restaurar.dump
 ```
 
-### Proxies
+## Proxies
 
 1. Cadastre cada IP com `POST /admin/proxy-pool` (`label`, `proxy_url` em `socks5://` ou `http://`, `max_devices` de 1 a 3).
 2. Uma sessão sem proxy recebe um do pool na próxima conexão (`/session/connect`). Reconecte poucos números por vez e acompanhe se continuam logados.

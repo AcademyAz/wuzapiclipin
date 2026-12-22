@@ -3,11 +3,118 @@ package main
 import (
 	"context"
 	"errors"
+	"net/http"
+	"net/http/httptest"
 	"testing"
 	"time"
 
+	"github.com/gorilla/mux"
 	"github.com/jmoiron/sqlx"
+	"go.mau.fi/whatsmeow"
+	"go.mau.fi/whatsmeow/store"
+	"go.mau.fi/whatsmeow/types"
 )
+
+func TestSessionQRNormalClosure(t *testing.T) {
+	qr := make(chan whatsmeow.QRChannelItem, 2)
+	qr <- whatsmeow.QRChannelItem{Event: "code", Code: "test-code"}
+	qr <- whatsmeow.QRChannelSuccess
+	close(qr)
+	for _, want := range []string{"code", "success"} {
+		evt, ok := receiveSessionQR(context.Background(), qr)
+		if !ok || evt.Event != want {
+			t.Fatalf("event=%q ok=%v, want %q", evt.Event, ok, want)
+		}
+	}
+	if _, ok := receiveSessionQR(context.Background(), qr); ok {
+		t.Fatal("closed QR channel reported an event")
+	}
+}
+
+func TestQRPairingFailed(t *testing.T) {
+	client := whatsmeow.NewClient(&store.Device{}, nil)
+	if !qrPairingFailed(false, client) {
+		t.Fatal("a QR channel that closed without success or login was not reported as failed")
+	}
+	if qrPairingFailed(true, client) {
+		t.Fatal("a QR channel that reported success was reported as failed")
+	}
+
+	// A pairing error can come after whatsmeow stored the device ID.
+	id := types.NewJID("123456789", types.DefaultUserServer)
+	client.Store.ID = &id
+	if !qrPairingFailed(false, client) {
+		t.Fatal("a pairing error after the device ID was stored was not reported as failed")
+	}
+}
+
+func TestSessionQRCanceledBeforeReceive(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	qr := make(chan whatsmeow.QRChannelItem, 1)
+	qr <- whatsmeow.QRChannelSuccess
+	if _, ok := receiveSessionQR(ctx, qr); ok {
+		t.Fatal("processed a buffered QR event after cancellation")
+	}
+}
+
+func TestFullDeletionCancelsOpenQRChannel(t *testing.T) {
+	s := makeTestServer(t)
+	const userID = "delete-open-qr"
+	insertDeviceTestUser(t, s, userID, "", "")
+	kill := make(chan bool, 1)
+	setKillChannel(userID, kill)
+	t.Cleanup(func() { deleteKillChannel(userID, kill) })
+	otherKill := make(chan bool, 1)
+	setKillChannel("qr-other-session", otherKill)
+	t.Cleanup(func() { deleteKillChannel("qr-other-session", otherKill) })
+	ctx, cancel := sessionContext(kill)
+	defer cancel()
+	qr := make(chan whatsmeow.QRChannelItem)
+	ownerDone := make(chan struct{})
+	go func() {
+		defer close(ownerDone)
+		defer deleteKillChannel(userID, kill)
+		for {
+			if _, ok := receiveSessionQR(ctx, qr); !ok {
+				return
+			}
+		}
+	}()
+	// Synchronize with the owner consuming QR events before requesting deletion.
+	select {
+	case qr <- whatsmeow.QRChannelItem{Event: "code", Code: "test-code"}:
+	case <-time.After(2 * time.Second):
+		t.Fatal("session owner did not start consuming QR events")
+	}
+	// Leave qr open, as Whatsmeow can do after an expected disconnect.
+	response := httptest.NewRecorder()
+	req := mux.SetURLVars(httptest.NewRequest(http.MethodDelete, "/", nil), map[string]string{"id": userID})
+	s.DeleteUserComplete()(response, req)
+	if response.Code != http.StatusOK {
+		t.Fatalf("%d %s", response.Code, response.Body.String())
+	}
+	select {
+	case <-ownerDone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("QR session owner did not exit")
+	}
+	if _, running := getKillChannel(userID); running {
+		t.Fatal("deleted session still registered")
+	}
+	var count int
+	if err := s.db.Get(&count, `SELECT COUNT(*) FROM users WHERE id=$1`, userID); err != nil || count != 0 {
+		t.Fatalf("user retained: count=%d err=%v", count, err)
+	}
+	if ch, running := getKillChannel("qr-other-session"); !running || ch != otherKill {
+		t.Fatal("another session's registration changed")
+	}
+	select {
+	case <-otherKill:
+		t.Fatal("another session was signaled")
+	default:
+	}
+}
 
 func TestSessionConnectRetry(t *testing.T) {
 	failure := errors.New("temporary connection failure")

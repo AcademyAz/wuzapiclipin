@@ -341,7 +341,7 @@ func (s *server) SendCarousel() http.HandlerFunc {
 		}
 
 		historyLimit, _ := strconv.Atoi(r.Context().Value("userinfo").(Values).Get("History"))
-		s.saveOutgoingMessageToHistory(txtid, recipient.String(), messageID, "carousel", body, "", historyLimit)
+		s.saveOutgoingMessageToHistory(txtid, recipient.String(), messageID, "carousel", body, "", response.Timestamp, historyLimit)
 
 		token := r.Context().Value("userinfo").(Values).Get("Token")
 		s.publishSentMessageEvent(token, txtid, txtid, recipient, messageID, finalMessage, response.Timestamp)

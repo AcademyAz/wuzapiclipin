@@ -32,6 +32,14 @@ services:
       # Com o pool cheio: "direct" conecta sem proxy (mais seguro durante a migração); "block" recusa a conexão.
       WUZAPI_PROXY_POOL_FALLBACK: ${WUZAPI_PROXY_POOL_FALLBACK:-direct}
       WUZAPI_SOCKET_RECOVERY: ${WUZAPI_SOCKET_RECOVERY:-true}
+      WUZAPI_APPSTATE_RECOVERY: ${WUZAPI_APPSTATE_RECOVERY:-true}
+      # Intervalo entre reconexões ao iniciar (ex.: "2s"). Vazio conecta todos juntos.
+      WUZAPI_STARTUP_CONNECT_GAP: ${WUZAPI_STARTUP_CONNECT_GAP:-}
+      WUZAPI_STARTUP_CONNECT_FIRST: ${WUZAPI_STARTUP_CONNECT_FIRST:-}
+      WUZAPI_STARTUP_CONNECT_UNTIL: ${WUZAPI_STARTUP_CONNECT_UNTIL:-}
+      WUZAPI_SKIP_CONTACTS: ${WUZAPI_SKIP_CONTACTS:-false}
+      # Todos os webhooks do Clipin usam certificado público válido.
+      WUZAPI_WEBHOOK_VERIFY_TLS: ${WUZAPI_WEBHOOK_VERIFY_TLS:-true}
     depends_on:
       db:
         condition: service_healthy
