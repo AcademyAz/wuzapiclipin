@@ -27,38 +27,32 @@ func TestFormatBlocklist(t *testing.T) {
 		}
 	})
 
-	t.Run("stringifies JIDs and passes dhash through", func(t *testing.T) {
+	t.Run("prefers PN and falls back to LID while preserving dhash", func(t *testing.T) {
 		j1, ok1 := parseJID("5491155554445")
-		j2, ok2 := parseJID("5491155553935")
+		j2, ok2 := parseJID("456@lid")
 		if !ok1 || !ok2 {
 			t.Fatalf("parseJID failed: ok1=%v ok2=%v", ok1, ok2)
 		}
-		bl := &types.Blocklist{DHash: "1234567890", Items: []types.BlocklistItem{{PN: j1}, {PN: j2}}}
-		want := []string{"5491155554445@s.whatsapp.net", "5491155553935@s.whatsapp.net"}
+		bl := &types.Blocklist{
+			DHash: "1234567890",
+			Items: []types.BlocklistItem{
+				{PN: j1, LID: types.NewJID("123", types.HiddenUserServer)},
+				{LID: j2},
+			},
+		}
 
 		got := formatBlocklist(bl)
 		jids := got["Blocklist"].([]string)
-		if len(jids) != len(want) {
-			t.Fatalf("len(Blocklist) = %d; want %d", len(jids), len(want))
+		if len(jids) != len(bl.Items) {
+			t.Fatalf("len(Blocklist) = %d; want %d", len(jids), len(bl.Items))
 		}
-		for i := range want {
-			if jids[i] != want[i] {
-				t.Errorf("Blocklist[%d] = %q; want %q", i, jids[i], want[i])
+		for i, expected := range []types.JID{j1, j2} {
+			if jids[i] != expected.String() {
+				t.Errorf("Blocklist[%d] = %q; want %q", i, jids[i], expected.String())
 			}
 		}
 		if got["DHash"] != "1234567890" {
 			t.Errorf("DHash = %v; want %q", got["DHash"], "1234567890")
-		}
-	})
-
-	t.Run("prefers PN and falls back to LID", func(t *testing.T) {
-		bl := &types.Blocklist{Items: []types.BlocklistItem{
-			{PN: types.NewJID("5491155554445", types.DefaultUserServer), LID: types.NewJID("111", types.HiddenUserServer)},
-			{LID: types.NewJID("222", types.HiddenUserServer)},
-		}}
-		jids := formatBlocklist(bl)["Blocklist"].([]string)
-		if len(jids) != 2 || jids[0] != "5491155554445@s.whatsapp.net" || jids[1] != "222@lid" {
-			t.Fatalf("unexpected blocklist JIDs: %v", jids)
 		}
 	})
 }
