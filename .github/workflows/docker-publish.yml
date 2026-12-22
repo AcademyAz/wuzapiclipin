@@ -1,14 +1,12 @@
 name: Publish Docker image
 
 on:
-  push:
-    branches:
-      - main
-  pull_request:
-    branches:
-      - main
-    types: [closed]
-  workflow_dispatch:
+  release:
+    types: [published]
+
+concurrency:
+  group: docker-release-${{ github.event.release.tag_name }}
+  cancel-in-progress: false
 
 jobs:
   build-and-push:
@@ -16,11 +14,13 @@ jobs:
     environment: DOCKER
     # Publica a imagem asternic/wuzapi no Docker Hub do projeto original. No fork não há essas credenciais
     # e o deploy é feito pelo Dokploy compilando o repositório (ver DOKPLOY.md).
-    if: github.repository == 'asternic/wuzapi' && (github.event_name != 'pull_request' || github.event.pull_request.merged == true)
+    if: github.repository == 'asternic/wuzapi'
 
     steps:
       - name: Check out the repo
         uses: actions/checkout@v6
+        with:
+          ref: ${{ github.event.release.tag_name }}
 
       - name: Set up QEMU
         uses: docker/setup-qemu-action@v4
@@ -42,8 +42,12 @@ jobs:
         uses: docker/metadata-action@v6
         with:
           images: asternic/wuzapi
+          flavor: |
+            latest=false
           tags: |
-            type=raw,value=latest
+            type=semver,pattern={{version}},value=${{ github.event.release.tag_name }}
+            type=semver,pattern={{major}}.{{minor}},value=${{ github.event.release.tag_name }}
+            type=raw,value=latest,enable=${{ github.event.release.prerelease == false }}
             type=sha,format=short
 
       - name: Build and push Docker image
@@ -51,6 +55,8 @@ jobs:
         with:
           context: .
           platforms: linux/amd64,linux/arm64
+          pull: true
+          no-cache: true
           push: true
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
