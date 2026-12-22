@@ -13,6 +13,34 @@ import (
 
 type Middleware = alice.Constructor
 
+func applyAccessLogMiddleware(c alice.Chain, routerLog zerolog.Logger) alice.Chain {
+	c = c.Append(hlog.NewHandler(routerLog))
+	c = c.Append(hlog.AccessHandler(func(r *http.Request, status, size int, duration time.Duration) {
+		hlog.FromRequest(r).Info().
+			Str("method", r.Method).
+			Str("url", redactTokenInURL(r.URL)).
+			Int("status", status).
+			Int("size", size).
+			Dur("duration", duration).
+			Str("userid", r.Context().Value("userinfo").(Values).Get("Id")).
+			Msg("Got API Request")
+	}))
+	c = c.Append(hlog.RemoteAddrHandler("ip"))
+	c = c.Append(hlog.UserAgentHandler("user_agent"))
+	c = c.Append(func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if ref := r.Referer(); ref != "" {
+				zerolog.Ctx(r.Context()).UpdateContext(func(c zerolog.Context) zerolog.Context {
+					return c.Str("referer", redactTokenInRawURL(ref))
+				})
+			}
+			next.ServeHTTP(w, r)
+		})
+	})
+	c = c.Append(hlog.RequestIDHandler("req_id", "Request-Id"))
+	return c
+}
+
 func (s *server) routes() {
 
 	ex, err := os.Executable()
@@ -57,6 +85,7 @@ func (s *server) routes() {
 	adminRoutes.Handle("/users/{id}", s.EditUser()).Methods("PUT")
 	adminRoutes.Handle("/users/{id}", s.DeleteUser()).Methods("DELETE")
 	adminRoutes.Handle("/users/{id}/full", s.DeleteUserComplete()).Methods("DELETE")
+	adminRoutes.Handle("/users/{id}/preserve-devices", s.DeleteUserPreserveDevices()).Methods("DELETE")
 	adminRoutes.Handle("/users/{id}/proxy-pool/release", s.ReleaseUserProxyPool()).Methods("POST")
 	adminRoutes.Handle("/proxy-pool", s.ListProxyPool()).Methods("GET")
 	adminRoutes.Handle("/proxy-pool", s.AddProxyPoolEntry()).Methods("POST")
@@ -65,23 +94,7 @@ func (s *server) routes() {
 
 	c := alice.New()
 	c = c.Append(s.authalice)
-	c = c.Append(hlog.NewHandler(routerLog))
-
-	c = c.Append(hlog.AccessHandler(func(r *http.Request, status, size int, duration time.Duration) {
-		hlog.FromRequest(r).Info().
-			Str("method", r.Method).
-			Stringer("url", r.URL).
-			Int("status", status).
-			Int("size", size).
-			Dur("duration", duration).
-			Str("userid", r.Context().Value("userinfo").(Values).Get("Id")).
-			Msg("Got API Request")
-	}))
-
-	c = c.Append(hlog.RemoteAddrHandler("ip"))
-	c = c.Append(hlog.UserAgentHandler("user_agent"))
-	c = c.Append(hlog.RefererHandler("referer"))
-	c = c.Append(hlog.RequestIDHandler("req_id", "Request-Id"))
+	c = applyAccessLogMiddleware(c, routerLog)
 
 	s.router.Handle("/session/connect", c.Then(s.Connect())).Methods("POST")
 	s.router.Handle("/session/disconnect", c.Then(s.Disconnect())).Methods("POST")
@@ -93,6 +106,7 @@ func (s *server) routes() {
 	s.router.Handle("/session/passkey-confirm", c.Then(s.PasskeyConfirm())).Methods("POST")
 	s.router.Handle("/session/passkey-status", c.Then(s.GetPasskeyStatus())).Methods("GET")
 	s.router.Handle("/session/history", c.Then(s.RequestHistorySync())).Methods("GET")
+	s.router.Handle("/session/appstate/reset", c.Then(s.ResetAppState(sendAppStateReset))).Methods("POST")
 
 	s.router.Handle("/webhook", c.Then(s.SetWebhook())).Methods("POST")
 	s.router.Handle("/webhook", c.Then(s.GetWebhook())).Methods("GET")
@@ -113,6 +127,7 @@ func (s *server) routes() {
 	s.router.Handle("/session/hmac/config", c.Then(s.GetHmacConfig())).Methods("GET")
 	s.router.Handle("/session/hmac/config", c.Then(s.DeleteHmacConfig())).Methods("DELETE")
 
+	s.router.Handle("/chat/send/raw", c.Then(s.SendRawMessage())).Methods("POST")
 	s.router.Handle("/chat/send/text", c.Then(s.SendMessage())).Methods("POST")
 	s.router.Handle("/chat/delete", c.Then(s.DeleteMessage())).Methods("POST")
 	s.router.Handle("/chat/send/image", c.Then(s.SendImage())).Methods("POST")
@@ -129,6 +144,7 @@ func (s *server) routes() {
 	s.router.Handle("/labels/message", c.Then(s.appStateHandler(labelAssociationPatch(true), sendAPIPatch))).Methods("POST")
 	s.router.Handle("/chat/mute", c.Then(s.appStateHandler(mutePatch, sendAPIPatch))).Methods("POST")
 	s.router.Handle("/chat/unread", c.Then(s.appStateHandler(unreadPatch, sendAPIPatch))).Methods("POST")
+	s.router.Handle("/chat/deletechat", c.Then(s.appStateHandler(deleteChatPatch, sendAPIPatch))).Methods("POST")
 	s.router.Handle("/chat/pinchat", c.Then(s.PinChat())).Methods("POST")
 	s.router.Handle("/chat/star", c.Then(s.StarMessage())).Methods("POST")
 	s.router.Handle("/chat/pin", c.Then(s.PinMessage())).Methods("POST")
@@ -199,6 +215,20 @@ func (s *server) routes() {
 	s.router.Handle("/newsletter/join", c.Then(s.NewsletterJoin())).Methods("POST")
 	s.router.Handle("/newsletter/leave", c.Then(s.NewsletterLeave())).Methods("POST")
 	s.router.Handle("/newsletter/mute", c.Then(s.NewsletterMute())).Methods("POST")
+	s.router.Handle("/newsletter/create", c.Then(s.CreateNewsletter())).Methods("POST")
+	s.router.Handle("/newsletter/info", c.Then(s.GetNewsletterInfo())).Methods("GET")
+	s.router.Handle("/newsletter/messages", c.Then(s.GetNewsletterMessages())).Methods("GET")
+	s.router.Handle("/newsletter/updates", c.Then(s.GetNewsletterUpdates())).Methods("GET")
+	s.router.Handle("/newsletter/subscribe", c.Then(s.SubscribeNewsletterLiveUpdates())).Methods("POST")
+	s.router.Handle("/newsletter/react", c.Then(s.NewsletterReact())).Methods("POST")
+	s.router.Handle("/newsletter/markviewed", c.Then(s.NewsletterMarkViewed())).Methods("POST")
+	s.router.Handle("/community/list", c.Then(s.ListCommunities())).Methods("GET")
+	s.router.Handle("/community/link", c.Then(s.LinkCommunityGroup())).Methods("POST")
+	s.router.Handle("/community/unlink", c.Then(s.UnlinkCommunityGroup())).Methods("POST")
+	s.router.Handle("/community/subgroups", c.Then(s.GetCommunitySubGroups())).Methods("GET")
+	s.router.Handle("/community/participants", c.Then(s.GetCommunityParticipants())).Methods("GET")
+	s.router.Handle("/group/members/export", c.Then(s.ExportGroupMembers())).Methods("GET")
+	s.router.Handle("/group/stats", c.Then(s.GroupStats())).Methods("GET")
 
 	s.router.PathPrefix("/").Handler(http.FileServer(http.Dir(exPath + "/static/")))
 }

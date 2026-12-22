@@ -188,6 +188,7 @@ func (s *server) SendStatus() http.HandlerFunc {
 			"status_image",
 			request.Text,
 			"",
+			response.Timestamp,
 			historyLimit,
 		)
 		s.publishSentMessageEvent(

@@ -38,11 +38,23 @@ const (
 )
 
 type server struct {
-	db     *sqlx.DB
-	router *mux.Router
-	exPath string
-	mode   ServerMode
+	messageSecretsOnce sync.Once
+	hasMessageSecrets  bool
+	db                 *sqlx.DB
+	router             *mux.Router
+	exPath             string
+	mode               ServerMode
+	historySavesMu     sync.Mutex
+	historySaves       map[historyChatKey]uint64
 }
+
+type historyChatKey struct {
+	userID  string
+	chatJID string
+}
+
+// historyTrimInterval runs the per-chat history trim on every Nth saved message (1 = every message).
+var historyTrimInterval uint64 = 1
 
 // Replace the global variables
 var (
@@ -51,6 +63,7 @@ var (
 	waDebug             = flag.String("wadebug", "", "Enable whatsmeow debug (INFO or DEBUG)")
 	logType             = flag.String("logtype", "console", "Type of log output (console or json)")
 	skipMedia           = flag.Bool("skipmedia", false, "Do not attempt to download media in messages")
+	skipContacts        = flag.Bool("skipcontacts", false, "Do not store contacts and chat settings synced from WhatsApp")
 	osName              = flag.String("osname", "Mac OS 10", "Connection OSName in Whatsapp")
 	platformType        = flag.String("platformtype", "DESKTOP", "Device platform type (DESKTOP, IPAD, ANDROID_TABLET, IOS_PHONE, ANDROID_PHONE, etc.)")
 	autoPresenceMode    = flag.String("autopresence", "available", "Automatic presence after connecting (available or unavailable)")
@@ -66,7 +79,8 @@ var (
 	mode                = flag.String("mode", "http", "Server mode: http or stdio")
 	dataDir             = flag.String("datadir", "", "Data directory for database and session files (defaults to executable directory)")
 
-	socketRecoveryEnabled = flag.Bool("socketrecovery", true, "Recover sessions after closed socket send errors")
+	socketRecoveryEnabled   = flag.Bool("socketrecovery", true, "Recover sessions after closed socket send errors")
+	appStateRecoveryEnabled = flag.Bool("appstaterecovery", true, "Recover app state collections that fail to sync (full resync, then a request to the primary device)")
 
 	globalHMACKeyEncrypted []byte
 	automaticPresence      = types.PresenceAvailable
@@ -76,6 +90,7 @@ var (
 	webhookRetryDelaySeconds = flag.Int("retrydelay", 30, "Delay in seconds between webhook retries")
 	webhookErrorQueueName    = flag.String("errorqueue", "webhook_errors", "RabbitMQ queue name for failed webhooks")
 	globalWebhookUseProxy    = flag.Bool("webhookuseproxy", true, "Route webhook deliveries through the per-user proxy when configured")
+	webhookVerifyTLS         = flag.Bool("webhookverifytls", false, "Verify the TLS certificate of webhook receivers")
 
 	container        *sqlstore.Container
 	clientManager    = NewClientManager()
@@ -88,7 +103,7 @@ var (
 
 var privateIPBlocks []*net.IPNet
 
-const version = "1.1.0-clipin.1"
+const version = "1.1.2-clipin.1"
 
 func parseAutomaticPresence(value string) (types.Presence, error) {
 	switch strings.ToLower(strings.TrimSpace(value)) {
@@ -212,8 +227,30 @@ func newSafeHTTPClient() *http.Client {
 	}
 }
 
+func init() {
+	for _, cidr := range []string{
+		"0.0.0.0/8",      // RFC1122 "this network" (routes to localhost on Linux)
+		"127.0.0.0/8",    // IPv4 loopback
+		"10.0.0.0/8",     // RFC1918
+		"172.16.0.0/12",  // RFC1918
+		"192.168.0.0/16", // RFC1918
+		"100.64.0.0/10",  // RFC6598 Carrier-Grade NAT
+		"169.254.0.0/16", // RFC3927 link-local
+		"::/128",         // IPv6 unspecified
+		"::1/128",        // IPv6 loopback
+		"fc00::/7",       // RFC4193 IPv6 Unique Local Address (private)
+		"fe80::/10",      // IPv6 link-local
+	} {
+		_, block, err := net.ParseCIDR(cidr)
+		if err != nil {
+			panic(fmt.Sprintf("Failed to parse CIDR string: %s: %v", cidr, err))
+		}
+		privateIPBlocks = append(privateIPBlocks, block)
+	}
+}
+
 func isPrivateOrLoopback(ip net.IP) bool {
-	if ip.IsLoopback() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() {
+	if ip.IsLoopback() || ip.IsUnspecified() || ip.IsPrivate() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() {
 		return true
 	}
 	for _, block := range privateIPBlocks {
@@ -229,23 +266,6 @@ func main() {
 	err := loadEnvAndConfigureLogging()
 	if err != nil {
 		log.Warn().Err(err).Msg("It was not possible to load the .env file (it may not exist).")
-	}
-
-	for _, cidr := range []string{
-		"127.0.0.0/8",    // IPv4 loopback
-		"10.0.0.0/8",     // RFC1918
-		"172.16.0.0/12",  // RFC1918
-		"192.168.0.0/16", // RFC1918
-		"100.64.0.0/10",  // RFC6598 Carrier-Grade NAT
-		"169.254.0.0/16", // RFC3927 link-local
-		"::1/128",        // IPv6 loopback
-		"fe80::/10",      // IPv6 link-local
-	} {
-		_, block, err := net.ParseCIDR(cidr)
-		if err != nil {
-			log.Fatal().Err(err).Msgf("Failed to parse CIDR string: %s", cidr)
-		}
-		privateIPBlocks = append(privateIPBlocks, block)
 	}
 
 	flag.Parse()
@@ -288,10 +308,21 @@ func main() {
 	if v := os.Getenv("WUZAPI_WEBHOOK_USE_PROXY"); v != "" {
 		*globalWebhookUseProxy = strings.ToLower(v) == "true" || v == "1"
 	}
+	if v := os.Getenv("WUZAPI_WEBHOOK_VERIFY_TLS"); v != "" {
+		*webhookVerifyTLS = strings.ToLower(v) == "true" || v == "1"
+	}
+
+	if contactStoreSkipped() {
+		log.Info().Msg("Contacts and chat settings synced from WhatsApp will not be stored")
+	}
 
 	log.Info().
 		Bool("use_proxy_when_configured", *globalWebhookUseProxy).
 		Msg("Webhook proxy routing policy configured")
+
+	log.Info().
+		Bool("verify_tls", *webhookVerifyTLS).
+		Msg("Webhook TLS verification policy configured")
 
 	log.Info().
 		Bool("enabled", *webhookRetryEnabled).
@@ -325,12 +356,29 @@ func main() {
 	automaticPresence = configuredPresence
 	log.Info().Str("presence", string(automaticPresence)).Msg("Automatic session presence configured")
 
+	if v := os.Getenv("WUZAPI_HISTORY_TRIM_INTERVAL"); v != "" {
+		interval, err := strconv.ParseUint(v, 10, 64)
+		if err != nil || interval == 0 {
+			log.Fatal().Str("value", v).Msg("Invalid WUZAPI_HISTORY_TRIM_INTERVAL value")
+		}
+		historyTrimInterval = interval
+		log.Info().Uint64("interval", interval).Msg("History trim interval configured")
+	}
+
 	if v := os.Getenv("WUZAPI_SOCKET_RECOVERY"); v != "" {
 		enabled, err := strconv.ParseBool(v)
 		if err != nil {
 			log.Fatal().Err(err).Msg("Invalid WUZAPI_SOCKET_RECOVERY value")
 		}
 		*socketRecoveryEnabled = enabled
+	}
+
+	if v := os.Getenv("WUZAPI_APPSTATE_RECOVERY"); v != "" {
+		enabled, err := strconv.ParseBool(v)
+		if err != nil {
+			log.Fatal().Err(err).Msg("Invalid WUZAPI_APPSTATE_RECOVERY value")
+		}
+		*appStateRecoveryEnabled = enabled
 	}
 
 	if v := os.Getenv("WUZAPI_PROXY_POOL_FALLBACK"); v != "" {
@@ -578,6 +626,7 @@ func startHTTPMode(s *server) {
 			<-done
 			once.Do(func() {
 				log.Warn().Msg("Stopping server...")
+				stopStartupConnect()
 				if store, err := getMediaStore(); err == nil {
 					store.cancel()
 				}

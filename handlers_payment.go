@@ -400,7 +400,7 @@ func (s *server) SendRequestPayment() http.HandlerFunc {
 		}
 
 		historyLimit, _ := strconv.Atoi(r.Context().Value("userinfo").(Values).Get("History"))
-		s.saveOutgoingMessageToHistory(userID, recipient.String(), messageID, "request-payment", body, "", historyLimit)
+		s.saveOutgoingMessageToHistory(userID, recipient.String(), messageID, "request-payment", body, "", response.Timestamp, historyLimit)
 		token := r.Context().Value("userinfo").(Values).Get("Token")
 		s.publishSentMessageEvent(token, userID, userID, recipient, messageID, message, response.Timestamp, "request-payment")
 

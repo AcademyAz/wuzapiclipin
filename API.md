@@ -71,7 +71,7 @@ Response:
 
 *POST /admin/users*
 
-Adds a new user
+Adds a new user. A token must contain a non-whitespace value. Leading and trailing whitespace is removed on creation and token edits. Tokens are unique across all users: a duplicate token returns `409 Conflict`, including concurrent requests. Blank credentials return `401 Unauthorized` on user endpoints even when a legacy database/cache entry exists.
 
 Example Request:
 ```
@@ -131,24 +131,67 @@ You can create a user with optional proxy and S3 storage configuration. All fiel
 
 If you omit `proxyConfig` or `s3Config`, the user will be created without proxy or S3 integration, maintaining full backward compatibility.
 
-## Delete User 
+## Edit User
 
-*DELETE /admin/users/{id}*
+`PUT /admin/users/{id}` applies a partial admin update. Omit `token` to keep it
+unchanged; a nonempty token value is trimmed and must not consist only of
+whitespace. Reusing another user's token returns `409 Conflict`, and none of the
+other requested fields are applied. Keeping the user's own token is allowed.
+A successful token rotation invalidates the account's cached credentials, so the
+previous token is rejected immediately on subsequent requests.
 
-Deletes one user from the system by ID
+The SQLite/PostgreSQL unique index enforces this across concurrent creation and
+edit requests. See [upgrade handling for existing duplicate tokens](README.md#user-token-uniqueness-upgrade).
 
-Example Request:
+## Delete User
+
+All deletion endpoints require the admin token in the `Authorization` header.
+
+| Endpoint | Behavior |
+| --- | --- |
+| `DELETE /admin/users/{id}` | Deletes only the user database row. Does not coordinate session shutdown or clean up history, files or device credentials. |
+| `DELETE /admin/users/{id}/full` | Stops the session, attempts remote logout, safely deletes its identified device credentials, and removes the user, history, memory state and local/S3 files. |
+| `DELETE /admin/users/{id}/preserve-devices` | Stops the session and removes the user, history, memory state and local/S3 files, preserving all WhatsApp device credentials without remote logout. |
+
+### Full deletion and ambiguous devices
+
+If `device_jid` is empty and several stored devices match the account, full deletion returns HTTP `409` and retains the user and devices:
+
+```json
+{"code":409,"success":false,"error_code":"ambiguous_device_ownership","error":"could not safely remove device credentials; user retained"}
 ```
-curl -s -X DELETE -H 'Authorization: {{WUZAPI_ADMIN_TOKEN}}' http://localhost:8080/admin/users/2
+
+The administrator can explicitly choose the recovery endpoint below. Never select an arbitrary device or delete all devices sharing the phone number.
+
+### Delete an instance while preserving devices
+
+```bash
+curl -s -X DELETE -H 'Authorization: {{WUZAPI_ADMIN_TOKEN}}' \
+  http://localhost:8080/admin/users/INSTANCE_ID/preserve-devices
 ```
 
-Response:
+No request body is required. Calling this endpoint explicitly opts into preserving credentials; it is available even without a previous failed full deletion.
 
 ```json
 {
-  "Details": "User deleted successfully"
+  "code": 200,
+  "success": true,
+  "data": {"id": "INSTANCE_ID", "name": "example", "jid": "", "devices_preserved": true},
+  "details": "user instance removed; WhatsApp credentials preserved and devices remain linked to the phone"
 }
 ```
+
+The operation blocks new connections while stopping the session. If shutdown exceeds the timeout or another deletion is in progress, it returns `409` and retains the user. It returns `404` for an unknown user, `401` for invalid admin authentication, and `500` for database errors. Local/S3 file cleanup errors are logged on a best-effort basis, as with full deletion; success does not guarantee every file was removed.
+
+This permanently removes application data but does **not** unlink devices from the phone. Unowned credentials remain stored; orphaned credential cleanup is a separate administrative task. To use the number again, create a new instance and pair it by QR or pairing code so its exact device ownership is recorded.
+
+Stdio equivalent (one JSON-RPC request per line):
+
+```json
+{"jsonrpc":"2.0","id":"recovery-1","method":"admin.users.delete.preserve_devices","params":{"userId":"INSTANCE_ID","adminToken":"ADMIN_TOKEN"}}
+```
+
+The simple and full deletion methods remain `admin.users.delete` and `admin.users.delete.full`.
 
 ---
 
@@ -236,10 +279,61 @@ curl -s -X POST -H 'Authorization: {{WUZAPI_ADMIN_TOKEN}}' http://localhost:8080
 The following _webhook_ endpoints are used to get or set the webhook that will be called whenever a message or event is received. Available event types are:
 
 * Message
+* Archive
+* Pin
+* Mute
+* Star
+* DeleteChat
+* ClearChat
+* MarkChatAsRead
+* DeleteForMe
+* Contact
+* PushName
+* BusinessName
+* SendMessage (message sent through the API, delivered with `source: "api"`)
 * ReadReceipt
 * HistorySync
 * ChatPresence
 
+Changes to chats, messages and contacts are delivered as their own event types: `Star`, `LabelEdit`, `LabelAssociationChat`, `LabelAssociationMessage`, `MarkChatAsRead`, `DeleteForMe`, `DeleteChat`, `ClearChat`, `Archive`, `Pin`, `Mute`, `Contact` and `PushName`. A vote on a poll is also delivered as `PollVote`, with the same `pollCreationMsgID`, `selectedOptions` and `selectedHashesB64` as the `pollVote` field of the `Message` event, so a session that does not subscribe to `Message` still receives votes. A rejected call is delivered as `CallReject`. Subscribe to them by name, or with `All`.
+
+
+### Chat and contact change events
+
+Subscribe to individual event names or `All` to receive changes made from other
+linked devices. The existing `All` subscription includes these new types:
+
+| Type | Change |
+| --- | --- |
+| `Archive` | Chat archived or unarchived |
+| `Pin` | Chat pinned or unpinned |
+| `Mute` | Chat mute settings changed |
+| `Star` | Message starred or unstarred |
+| `DeleteChat` | Chat deleted on another device |
+| `ClearChat` | Chat cleared on another device |
+| `MarkChatAsRead` | Chat marked read or unread |
+| `DeleteForMe` | Message deleted only for this account |
+| `Contact` | Saved contact details changed |
+| `PushName` | Sender's display name changed |
+| `BusinessName` | Sender's verified business name changed |
+
+The usual envelope contains `type` and the original whatsmeow object in `event`.
+For chat actions, inspect `event.Action`; `Star` and `DeleteForMe` identify the
+message with `event.ChatJID` and `event.MessageID`. These notifications use the
+existing subscription and delivery pipeline for user/global webhooks, RabbitMQ,
+and stdio notifications. No new HTTP or JSON-RPC request method is needed.
+
+Chat/contact app-state events marked `FromFullSync: true` are skipped, so these
+notifications describe incremental changes rather than an initial-state snapshot.
+`PushName` and `BusinessName` do not have a full-sync marker in the pinned library.
+`WUZAPI_IGNORE_GROUP_EVENTS=true` also filters these new events for group chats,
+including name changes originating from group messages.
+
+With `WUZAPI_SKIP_CONTACTS=true`, whatsmeow does not generate the usual `PushName`
+and `BusinessName` notifications because its contact store reports no persisted
+name change. Live `Contact` and chat-setting events can still be forwarded: that
+option controls storage and does not redact event delivery. Receiving a deletion
+or clear notification does not itself delete WuzAPI's stored local history.
 
 ## Sets webhook
 
@@ -438,9 +532,24 @@ You can subscribe to different types of messages so they are POSTED to your conf
 Available message types to subscribe to are: 
 
 * Message
+* Archive
+* Pin
+* Mute
+* Star
+* DeleteChat
+* ClearChat
+* MarkChatAsRead
+* DeleteForMe
+* Contact
+* PushName
+* BusinessName
 * ReadReceipt
 * HistorySync
 * ChatPresence
+
+Label snapshot events marked `FromFullSync` are skipped, and label associations to group chats respect `WUZAPI_IGNORE_GROUP_EVENTS`.
+
+The chat, message and contact state events listed in the [Webhook](#webhook) section (`Star`, `Pin`, `Archive` and the others) can be subscribed to the same way.
 
 If the session has no proxy and the [proxy pool](#user-content-proxy-pool) is in use, a pool proxy is assigned before connecting. If every pool proxy is at capacity, the request fails with `503` (or connects without a proxy when `WUZAPI_PROXY_POOL_FALLBACK=direct`).
 
@@ -534,7 +643,7 @@ Response:
 
 ## Status
 
-Retrieve status (IsConnected means websocket connection is initiated, IsLoggedIn means QR code was scanned and session is ready to receive/send messages)
+Retrieve status (`connected` means the websocket connection is established; `loggedIn` means the session is authenticated and ready to receive/send messages)
 
 If its not logged in, you can use the [/session/qr](#user-content-gets-qr-code) endpoint to get the QR code to scan
 
@@ -552,13 +661,63 @@ Response:
 {
   "code": 200,
   "data": {
-    "Connected": true,
-    "LoggedIn": true
+    "connected": true,
+    "loggedIn": true
   },
   "success": true
 }
 
 ```
+
+Staged startup connect: while a session waits for its turn ([`WUZAPI_STARTUP_CONNECT_GAP`](README.md#staged-startup-connect)), the response also carries `startupPending: true` and `startupConnectAt`, an RFC3339 estimate of when the session connects. Both fields are absent for every other session. The `/admin/users` rows carry them too.
+
+---
+
+## Reset app state collections
+
+Last resort for app state collections whose server snapshot never verifies (for
+example `mismatching LTHash` or `mismatching content MAC`) and that the primary
+device does not repair when asked for a fresh copy (see "App state recovery" in
+the README), so every write to them (`/chat/archive`, `/chat/unread`,
+`/chat/mute`, pins, labels) keeps failing with `409 conflict`. It sends
+whatsmeow's fatal app state exception notification to the primary device, which
+resets the given collections.
+
+**This logs out every linked device of the account, including this session.
+Each one must be linked again afterwards.** It is never sent automatically.
+
+Endpoint: _/session/appstate/reset_ (stdio `session.appstate.reset`)
+
+Method: **POST**
+
+* `Collections` (required): one or more of `critical_block`,
+  `critical_unblock_low`, `regular_high`, `regular`, `regular_low`. Duplicates
+  are ignored; an unknown name returns `400` with the valid names.
+* `Confirm` (required): must be `true`, otherwise `400`.
+
+The session must be connected and logged in (`500` otherwise). Unknown fields
+and trailing JSON are rejected.
+
+```
+curl -s -X POST -H 'Token: 1234ABCD' -H 'Content-Type: application/json' --data '{"Collections":["regular_low"],"Confirm":true}' http://localhost:8080/session/appstate/reset
+```
+
+Response:
+
+```json
+{
+  "code": 200,
+  "data": {
+    "Details": "App state reset requested; the primary device will log out all linked devices",
+    "Id": "3EB0C767D0D1A6F4FD29",
+    "Collections": ["regular_low"]
+  },
+  "success": true
+}
+```
+
+There is no other response: the primary device answers by logging out the
+linked devices.
 
 ---
 
@@ -729,7 +888,7 @@ Response:
 
 ## Gets all contacts
 
-Gets all contacts for the account.
+Gets all contacts for the account. Returns an empty contact map (`{}` in the response data) when the server runs with `WUZAPI_SKIP_CONTACTS=true` or `-skipcontacts`. Existing stored rows are not deleted. This option also affects the recipient list for `status@broadcast` when WhatsApp status privacy uses all contacts or an exclusion list; a successful send can reach only the linked account. See [Contact data minimization](README.md#contact-data-minimization) for details.
 
 Endpoint: _/user/contacts_
 
@@ -929,6 +1088,16 @@ Response:
 
 Chat endpoints support sending, deleting and editing messages, read receipts, and presence.
 
+When history is enabled, reactions (`/chat/react`), edits (`/chat/send/edit`) and
+deletes (`/chat/delete`) sent through the API are stored in `message_history`
+like received ones: a separate row with its own `message_id`, `sender_jid` `me`
+and `message_type` `reaction`, `edit` or `delete`. Reactions and edits keep the
+target's ID in `quoted_message_id`, deletes in `text_content`. Removing a reaction
+through the API stores a `reaction` row with an empty `text_content`.
+Newsletter edits and deletes use a generated local history `message_id`, because
+WhatsApp reuses the original message's ID for these actions. The target fields
+and endpoint responses remain the same.
+
 ## Delete a message
 
 *POST /chat/delete*
@@ -990,6 +1159,16 @@ session's `token`:
 ```
 
 
+## Send Raw Message
+
+Endpoint: _/chat/send/raw_ (POST; user token required). Stdio method: `chat.send.raw`.
+
+Send a WhatsApp protobuf message as JSON. Experimental: unknown protobuf fields and empty messages are rejected. Internal protocolMessage, senderKeyDistributionMessage, fastRatchetKeySenderKeyDistributionMessage, and deviceSentMessage fields are rejected at any nesting level; use dedicated API operations for edits and revokes. Other recognized protobuf content is passed through without type-specific validation; WhatsApp acceptance and rendering are not guaranteed. Successful sends are saved when history is enabled and publish the standard sent-message event to RabbitMQ when configured.
+
+`Phone` (required destination), `Message` (required protobuf JSON object), and `Id` (optional message ID).
+
+A successful response contains `Details`, `Id`, and `Timestamp`.
+
 ## Send Text Message
 
 Sends a text message or reply. For replies, ContextInfo data should be completed with the StanzaID (ID of the message we are replying to), and Participant (user JID we are replying to). If ID is 
@@ -1010,6 +1189,11 @@ Example sending a new message with link preview
 curl -X POST -H 'Token: 1234ABCD' -H 'Content-Type: application/json' --data '{"Phone":"5491155554444","Body":"Check my site? https://example.com", "Id": "90B2F8B13FAC8A9CF6B06E99C7834DC5","LinkPreview": true}' http://localhost:8080/chat/send/text
 ```
 
+Example sending a link preview built from another URL (the card shows the Open Graph tags of `LinkPreviewURL`, but still points to the first link in `Body`; must be https, otherwise the link in `Body` is used)
+```
+curl -X POST -H 'Token: 1234ABCD' -H 'Content-Type: application/json' --data '{"Phone":"5491155554444","Body":"Offer https://example.com/short-link","LinkPreview": true,"LinkPreviewURL":"https://example.com/preview"}' http://localhost:8080/chat/send/text
+```
+
 Example replying to some message:
 
 ```
@@ -1028,21 +1212,6 @@ Response:
   },
   "success": true
 }
-```
-
----
-
-## Send Template Message
-
-Sends a template message or reply. Template messages can contain call to action buttons: up to three quick replies, call button, and link button.
-
-Endpoint: _/chat/send/template_
-
-Method: **POST**
-
-
-```
-curl -X POST -H 'Token: 1234ABCD' -H 'Content-Type: application/json' --data '{"Phone":"5491155554444","Content":"Template content","Footer":"Some footer text","Buttons":[{"DisplayText":"Yes","Type":"quickreply"},{"DisplayText":"No","Type":"quickreply"},{"DisplayText":"Visit Site","Type":"url","Url":"https://www.fop2.com"},{"DisplayText":"Llamame","Type":"call","PhoneNumber":"1155554444"}]}' http://localhost:8080/chat/send/template
 ```
 
 ---
@@ -1137,7 +1306,9 @@ an `Id` does not provide idempotency and does not replace an existing history ro
 
 ## Send Audio Message
 
-Sends an Audio message. Audio must be in Opus format and base64 encoded in embedded format.
+Sends an Audio message, base64 encoded in embedded format or as an HTTP URL.
+
+When FFmpeg is installed (it is in the Docker image), audio WhatsApp would not play is converted automatically: voice notes (`ptt`, the default) become Ogg/Opus, so browser recordings (WebM from Chrome/Firefox, MP4/AAC from Safari) work as voice notes; regular audio files that are not Ogg/Opus, MP3, AAC/M4A or AMR are converted too. When `Seconds` or `Waveform` are omitted they are filled from the audio, so voice notes show their duration and waveform. Inputs that are already compatible are sent unchanged. Set `"convert": false` to send the bytes as given. Inputs that cannot be probed keep the previous behavior; inputs without an audio stream return 422.
 
 Endpoint: _/chat/send/audio_
 
@@ -1182,7 +1353,9 @@ curl -X POST -H 'Token: 1234ABCD' -H 'Content-Type: application/json' --data '{"
 
 ## Send Video Message
 
-Sends a Video message. Video must be in mp4 or 3gpp and base64 encoded in embedded format. You can optionally specify a text Caption and a JpegThumbnail
+Sends a Video message, base64 encoded in embedded format or as an HTTP URL. You can optionally specify a text Caption and a JpegThumbnail.
+
+When FFmpeg is installed, videos that are not MP4 with H.264 video (and AAC audio, if any) — for example WebM recorded by browsers, MOV or HEVC from phones — are converted to MP4 H.264/AAC (max 1280 px wide). Duration, width and height are filled in, and a thumbnail is generated when JpegThumbnail is omitted. Set `"convert": false` to send the bytes as given.
 
 Endpoint: _/chat/send/video_
 
@@ -1435,7 +1608,7 @@ Unpin success:
 
 ## Download Image
 
-Downloads an Image from a message and retrieves it Base64 media encoded. Required request parameters are: Url, MediaKey, Mimetype, FileSHA256 and FileLength
+Downloads an Image from a message and retrieves it Base64 media encoded. Provide `DirectPath` or `Url` (the path is derived from `Url` when `DirectPath` is omitted). Encrypted media requires `MediaKey`, `FileEncSHA256`, and `FileSHA256`. For unencrypted Channel/Newsletter media, omit `MediaKey` and `FileEncSHA256` or pass empty strings; `FileSHA256` is optional and is verified when supplied. `Mimetype` labels the returned data URL. These rules also apply to `/chat/downloadsticker`.
 
 endpoint: _/chat/downloadimage_
 
@@ -1449,7 +1622,7 @@ curl -s -X POST -H 'Token: 1234ABCD' -H 'Content-Type: application/json' --data 
 
 ## Download Video
 
-Downloads a Video from a message and retrieves it Base64 media encoded. Required request parameters are: Url, MediaKey, Mimetype, FileSHA256 and FileLength
+Downloads a Video from a message and retrieves it Base64 media encoded. Provide `DirectPath` or `Url` (the path is derived from `Url` when `DirectPath` is omitted). Encrypted media requires `MediaKey`, `FileEncSHA256`, and `FileSHA256`. For unencrypted Channel/Newsletter media, omit `MediaKey` and `FileEncSHA256` or pass empty strings; `FileSHA256` is optional and is verified when supplied. `Mimetype` labels the returned data URL. These rules also apply to `/chat/downloadsticker`.
 
 endpoint: _/chat/downloadvideo_
 
@@ -1463,7 +1636,7 @@ curl -s -X POST -H 'Token: 1234ABCD' -H 'Content-Type: application/json' --data 
 
 ## Download Audio
 
-Downloads an Audio from a message and retrieves it Base64 media encoded. Required request parameters are: Url, MediaKey, Mimetype, FileSHA256 and FileLength
+Downloads an Audio from a message and retrieves it Base64 media encoded. Provide `DirectPath` or `Url` (the path is derived from `Url` when `DirectPath` is omitted). Encrypted media requires `MediaKey`, `FileEncSHA256`, and `FileSHA256`. For unencrypted Channel/Newsletter media, omit `MediaKey` and `FileEncSHA256` or pass empty strings; `FileSHA256` is optional and is verified when supplied. `Mimetype` labels the returned data URL. These rules also apply to `/chat/downloadsticker`.
 
 endpoint: _/chat/downloadaudio_
 
@@ -1477,7 +1650,7 @@ curl -s -X POST -H 'Token: 1234ABCD' -H 'Content-Type: application/json' --data 
 
 ## Download Document
 
-Downloads a Document from a message and retrieves it Base64 media encoded. Required request parameters are: Url, MediaKey, Mimetype, FileSHA256 and FileLength
+Downloads a Document from a message and retrieves it Base64 media encoded. Provide `DirectPath` or `Url` (the path is derived from `Url` when `DirectPath` is omitted). Encrypted media requires `MediaKey`, `FileEncSHA256`, and `FileSHA256`. For unencrypted Channel/Newsletter media, omit `MediaKey` and `FileEncSHA256` or pass empty strings; `FileSHA256` is optional and is verified when supplied. `Mimetype` labels the returned data URL. These rules also apply to `/chat/downloadsticker`.
 
 endpoint: _/chat/downloaddocument_
 
@@ -2316,6 +2489,26 @@ group chats, and return the normal success envelope with `Details: Updated`.
 No local persistence or migration is added. Unknown fields and trailing JSON
 are rejected.
 
+## Delete a chat conversation
+
+`POST /chat/deletechat` (stdio `chat.deletechat`) deletes a whole conversation
+on every device of the account, like "Delete chat" in the phone app. It is an
+app state change; `/chat/delete` revokes a single message instead.
+
+```json
+{"Chat":"5491112345678@s.whatsapp.net","DeleteMedia":false,"LastMessageTimestamp":1700000000,"LastMessageId":"MESSAGE_ID","LastMessageFromMe":false}
+```
+
+Only `Chat` is required (phone/LID and group JIDs). WhatsApp clients use the
+last message to decide what the deletion covers, so send it when you know it:
+`LastMessageTimestamp` (Unix seconds), `LastMessageId` and `LastMessageFromMe`.
+`LastMessageSender` is required when that message was sent by someone else in a
+group, and rejected otherwise. Without them the range ends at the current time
+and has no message key. `DeleteMedia:true` also deletes the chat's media files
+from the devices. The messages stored in WuzAPI's message history are not
+deleted. Success returns `Details: Updated`; unknown fields and trailing JSON are
+rejected.
+
 ## WhatsApp labels
 
 Authenticated label operations update WhatsApp app state (account/client support
@@ -2440,3 +2633,60 @@ curl -X POST http://localhost:8080/chat/send/voice \
 This multipart endpoint is HTTP-only. Stdio clients continue to send prepared
 audio through `chat.send.audio`. Microphone capture in the web client requires
 HTTPS or localhost.
+
+### Legacy chat history index
+
+`GET /chat/history?chat_jid=index` returns only the authenticated user's
+conversation metadata. The `data` object is keyed by that user's ID and contains
+an array of `{ "chat_jid": "777@lid", "last_updated": "2026-11-11T12:00:00Z" }`
+entries, ordered by latest message time descending. It is `{}` when the user has
+no stored messages. History must be enabled. Other users' IDs, chats, and activity
+timestamps are never included.
+
+Stdio method: `chat.history`, with `token` and `chat_jid: "index"`.
+
+## Group participant changes in GroupInfo webhooks
+
+`GroupInfo` webhook payloads keep the raw event in `event` and, when members change, also include a flat summary similar to WAHA's `group.v2.participants`, so integrations do not need to diff the raw event:
+
+```json
+"groupParticipants": [
+  {"group": "120363000000000000@g.us", "action": "join", "participants": ["111@lid"], "author": "222@lid", "authorPN": "5511900000000@s.whatsapp.net", "joinReason": "invite"},
+  {"group": "120363000000000000@g.us", "action": "leave", "participants": ["333@lid"]}
+]
+```
+
+`action` is `join`, `leave`, `promote` or `demote`. Name, topic and settings changes do not add this field.
+
+## Channels, communities and group metrics
+
+All endpoints use the user `token` header and require a connected session.
+
+| Method | Path | Body / query | Notes |
+|---|---|---|---|
+| POST | `/newsletter/create` | `{"Name","Description","Picture"}` | Picture as base64 or data URL. Accepts the channel terms of service once if the first attempt fails. |
+| GET | `/newsletter/info` | `?jid=` or `?code=` (invite code or full channel link) | Metadata, including subscriber count and the viewer role. |
+| GET | `/newsletter/messages` | `?jid=&count=20&before=` | Posts with `ServerID`, `Views`, `Reactions`, `ReactionsTotal`, plus `Totals`. WhatsApp only returns view counts to channel admins. |
+| GET | `/newsletter/updates` | `?jid=&after=&count=` | View/reaction counters for posts after the given `ServerID`. `after` is required: WhatsApp does not answer without it (nor with `since`). |
+| POST | `/newsletter/subscribe` | `{"JID"}` | Subscribes to live updates so `NewsletterLiveUpdate` webhooks fire (previously nothing subscribed). Returns `DurationSeconds`; renew before it expires. |
+| POST | `/newsletter/react` | `{"JID","ServerID","Reaction","MessageID"}` | Empty `Reaction` removes it. |
+| POST | `/newsletter/markviewed` | `{"JID","ServerIDs":[]}` | |
+| GET | `/community/list` | `?type=community\|announcement\|group\|all` | Filters joined groups (default `community`). |
+| POST | `/community/link` / `/community/unlink` | `{"CommunityJID","GroupJID"}` | Requires community admin. The link can take a few seconds to show in `/community/subgroups`. |
+| GET | `/community/subgroups` | `?communityJID=` | Linked groups, including the announcement group (`IsDefaultSubGroup`). |
+| GET | `/community/participants` | `?communityJID=` | Participants across linked groups. To add members to a community, add them to its announcement group with `/group/updateparticipants`. |
+| GET | `/group/members/export` | `?groupJID=&format=csv` | JSON by default; CSV with jid, phone_number, lid, display_name, is_admin, is_super_admin. |
+| GET | `/group/stats` | `?groupJID=&days=30` | Messages per member, per day and per type, active and silent members, computed from this instance's message history (history must be enabled). |
+
+Stdio methods: `newsletter.create`, `newsletter.info`, `newsletter.messages`, `newsletter.updates`, `newsletter.subscribe`, `newsletter.react`, `newsletter.markviewed`, `community.list`, `community.link`, `community.unlink`, `community.subgroups`, `community.participants`, `group.members.export`, `group.stats` (query parameters go in `params`).
+
+Group metrics use the WhatsApp send time (`sent_at`), falling back to the storage
+time for legacy rows without it. Phone-number and LID aliases for each member,
+including messages sent by the account through the API, count as one sender.
+
+## Brazilian ninth digit
+
+Many Brazilian mobile accounts still live under the 12-digit number (55 + area code + 8 digits) while systems store the 13-digit form with the extra 9, or the reverse. Sending to the wrong form fails ("no LID found") or goes nowhere.
+
+For bare Brazilian mobile numbers (`55` + area code + 8 or 9 digits starting with 6-9) that are not already mapped to a LID, send endpoints ask WhatsApp which form exists and send to it. WhatsApp currently answers with the account's LID, which is then used as the recipient. Answers are cached for 24 hours (30 minutes when neither form exists). If WhatsApp cannot answer, the number is used as given. Explicit JIDs (`...@s.whatsapp.net`, `...@lid`) are never changed.
+
