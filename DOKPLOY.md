@@ -47,7 +47,7 @@ Restrinja `/api` e `/dashboard` no proxy ou firewall antes de liberar o serviço
 
 ## Atualização para a v1.1.2
 
-Produção roda hoje `1.1.0-clipin.1` (branch `atualiza-wuzapi-v1.1.0`, commit `6b618e2`). A branch `update/wuzapi-v1.1.2` junta a v1.1.2 do projeto original com as funções do fork: pagamento, carrossel com botão de copiar, status com imagem e ignorar grupos por sessão.
+Produção roda hoje `1.1.0-clipin.1`, publicada a partir da `main`. A branch `update/wuzapi-v1.1.2` junta a v1.1.2 do projeto original com as funções do fork: pagamento, carrossel com botão de copiar, status com imagem e ignorar grupos por sessão.
 
 Ao iniciar, a versão nova aplica no PostgreSQL as migrações 16 (`add_message_sent_at`), 17 (`message_sent_at_timezone`) e 18 (`unique_user_tokens`). Elas não têm volta automática. A 17 regrava a tabela `message_history` (669 MB em 22/12/2026), então a primeira subida pode demorar mais.
 
@@ -74,9 +74,9 @@ docker cp <container-do-db>:/tmp/wuzapi-antes-v112.dump ./wuzapi-antes-v112.dump
 
 ### Deploy
 
-1. No Dokploy, troque a branch do serviço para `update/wuzapi-v1.1.2`.
+1. Abra o PR de `update/wuzapi-v1.1.2` para `main`. **O merge já dispara o deploy**, porque o serviço acompanha a `main` com deploy automático. Só faça o merge depois do backup.
 2. As variáveis novas têm padrão no `docker-compose.yml`. `WUZAPI_WEBHOOK_VERIFY_TLS` vem ligada: um webhook com certificado inválido deixa de receber eventos.
-3. Faça o deploy e acompanhe os logs até aparecer `Database migration applied` para as migrações 16 a 18.
+3. Acompanhe os logs até aparecer `Database migration applied` para as migrações 16 a 18.
 
 ### Conferência
 
@@ -87,7 +87,7 @@ docker cp <container-do-db>:/tmp/wuzapi-antes-v112.dump ./wuzapi-antes-v112.dump
 
 ### Se der errado
 
-1. Volte a branch do serviço para `atualiza-wuzapi-v1.1.0` e faça o deploy.
+1. No Dokploy, troque a branch do serviço para `atualiza-wuzapi-v1.1.0` (mesmo código de antes) e faça o deploy. Não apague essa branch enquanto a v1.1.2 não estiver estável.
 2. Se a versão antiga não funcionar por causa das migrações, pare o `wuzapi-server` e restaure o backup:
 
 ```bash
