@@ -45,6 +45,9 @@ services:
         condition: service_healthy
     networks:
       - wuzapi-network
+      - wuzapi-proxy-network
+    labels:
+      - traefik.docker.network=wuzapi-proxy-network
     healthcheck:
       test: ["CMD", "curl", "-fsS", "http://localhost:8080/health"]
       interval: 15s
@@ -77,6 +80,10 @@ services:
 networks:
   wuzapi-network:
     driver: bridge
+  # Por onde o Traefik chega ao servidor, sem passar pela dokploy-network (compartilhada com os outros sistemas da VPS).
+  # Precisa existir antes do deploy: veja "Rede própria" no DOKPLOY.md. O banco não entra nela.
+  wuzapi-proxy-network:
+    external: true
 
 volumes:
   db_data:
