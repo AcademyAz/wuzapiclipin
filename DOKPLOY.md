@@ -29,6 +29,17 @@ Na aba **Domains**, associe o domínio ao serviço `wuzapi-server` usando a port
 
 O WuzAPI e o PostgreSQL não publicam portas diretamente no host. O acesso externo ao WuzAPI deve passar pelo proxy HTTPS do Dokploy, e o banco permanece restrito à rede interna do Compose.
 
+## Rede própria
+
+O Traefik chega ao `wuzapi-server` pela `wuzapi-proxy-network`. Assim o servidor não alcança os outros sistemas da VPS. Em um servidor novo, crie a rede antes do primeiro deploy. Sem ela, o container não liga e todos os números ficam fora do ar.
+
+```bash
+docker network create --driver overlay --attachable wuzapi-proxy-network
+docker network connect wuzapi-proxy-network dokploy-traefik
+```
+
+A cada deploy, o Dokploy liga de volta à `dokploy-network` o serviço que tem domínio. Para impedir, desligue a `dokploy-network` do serviço `wuzapi-server` nas configurações de rede do Compose no Dokploy, só depois de publicar este arquivo. Se o container do Traefik for recriado, confira se ele continua na `wuzapi-proxy-network`.
+
 ## Persistência
 
 Configure backup periódico do volume `db_data`. Ele contém os usuários, configurações e sessões vinculadas ao WhatsApp.
