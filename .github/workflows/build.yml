@@ -60,6 +60,20 @@ jobs:
         WUZAPI_TEST_POSTGRES_DSN: postgres://postgres:wuzapi-test-only@localhost:${{ job.services.postgres.ports[5432] }}/wuzapi_test?sslmode=disable
       run: go test -race ./...
 
+    - name: Test backup and restore with PostgreSQL
+      env:
+        BACKUP_TESTE_POSTGRES: "1"
+        PGHOST: localhost
+        PGPORT: ${{ job.services.postgres.ports[5432] }}
+        PGUSER: postgres
+        PGPASSWORD: wuzapi-test-only
+      run: node --test backup/backup.test.mjs
+
+    - name: Build backup image
+      run: |
+        docker build -t wuzapi-backup backup
+        docker run --rm --entrypoint sh wuzapi-backup -c 'pg_dump --version && node --version && node --check backup.mjs'
+
     - name: Build application
       run: go build -v -o wuzapi
 
