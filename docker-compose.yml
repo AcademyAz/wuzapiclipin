@@ -77,6 +77,27 @@ services:
     stop_grace_period: 30s
     restart: unless-stopped
 
+  # Cópia diária criptografada no Cloudflare R2. Sem as variáveis BACKUP_*, fica parado. Veja BACKUP.md.
+  backup:
+    build:
+      context: ./backup
+    environment:
+      PGHOST: db
+      PGUSER: ${DB_USER:-wuzapi}
+      PGPASSWORD: ${DB_PASSWORD:?DB_PASSWORD is required}
+      PGDATABASE: ${DB_NAME:-wuzapi}
+      BACKUP_R2_ENDPOINT: ${BACKUP_R2_ENDPOINT:-}
+      BACKUP_R2_BUCKET: ${BACKUP_R2_BUCKET:-}
+      BACKUP_R2_CHAVE_ID: ${BACKUP_R2_CHAVE_ID:-}
+      BACKUP_R2_CHAVE_SECRETA: ${BACKUP_R2_CHAVE_SECRETA:-}
+      BACKUP_CHAVE_PUBLICA: ${BACKUP_CHAVE_PUBLICA:-}
+      BACKUP_HORAS: ${BACKUP_HORAS:-24}
+    networks:
+      - wuzapi-network
+    mem_limit: 256m
+    init: true
+    restart: unless-stopped
+
 networks:
   wuzapi-network:
     driver: bridge

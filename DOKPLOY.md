@@ -42,7 +42,7 @@ A cada deploy, o Dokploy liga de volta à `dokploy-network` o serviço que tem d
 
 ## Persistência
 
-Configure backup periódico do volume `db_data`. Ele contém os usuários, configurações e sessões vinculadas ao WhatsApp.
+O volume `db_data` contém os usuários, configurações e sessões vinculadas ao WhatsApp. O serviço `backup` envia uma cópia criptografada por dia ao Cloudflare R2. Veja `BACKUP.md`.
 
 ## Verificação
 

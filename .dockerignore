@@ -2,6 +2,10 @@
 .gitignore
 .github
 
+# Não entram na imagem da WuzAPI: mudar o backup não pode recriar o servidor
+backup/
+docker-compose.yml
+
 # Development files
 .env
 .env.*
